@@ -74,6 +74,9 @@ def main():
                     help="paths.yaml 中基座路径的键")
     ap.add_argument("--pool", default=None,
                     help="15K pool jsonl：img_path 缺失时按 id 回填真实 img 路径")
+    ap.add_argument("--img-prefix", default=None,
+                    help="HF 相对 img 路径的本地映射前缀（MIT-10M images 目录）；"
+                         "相对路径不存在时依次尝试 prefix+原路径、prefix+首段目录+文件名")
     ap.add_argument("--variant", required=True, choices=["direct", "simplecot", "cpr"])
     ap.add_argument("--out", required=True)
     ap.add_argument("--limit", type=int, default=0)
@@ -104,6 +107,12 @@ def main():
             img_path = r.get("img_path") or r.get("img")
             if not img_path and args.pool:
                 img_path = pool_map.get(r.get("id"))
+            if img_path and not os.path.exists(img_path) and args.img_prefix and not os.path.isabs(img_path):
+                cand = os.path.join(args.img_prefix, img_path)
+                if not os.path.exists(cand):
+                    parts = img_path.split("/")
+                    cand = os.path.join(args.img_prefix, parts[0], os.path.basename(img_path))
+                img_path = cand
             if not img_path or not os.path.exists(img_path):
                 n_missing += 1
                 continue

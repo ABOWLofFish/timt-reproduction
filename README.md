@@ -17,8 +17,8 @@
 原始 MIT-10M ZH-EN / EN-ZH jsonl (211,660 / 349,690 行)
    │  sample_trans_data.py（seed 42，难度分层 4,500/4,500/6,000，自检与已建 id 清单逐位一致）
    ▼
-15K × 2 pool（= 51 上 J0 已建的两份，id 清单随套件发布：data/trans_{zhen,enzh}_15k_ids.txt）
-   │  gen_cpr_chain.py（三阶段 C-P-R，flash 多模态 API，四道闸口 G1）
+15K × 2 pool（= HF 数据集 quisso/timt_reproduction 发布的 trans_{zhen,enzh}_15k.jsonl；id 清单随套件发布）
+   │  C-P-R 链（= HF 数据集发布的 cpr_chains_{zhen,enzh}.jsonl；如需重新生产见 Step 3 附录）
    ▼
 canonical 链文件（只存一次：cognition/perception/trans + 池字段）
    │  render_sft_dataset.py --base-key {qwen3vl_4b,qwen35_4b} × 3 变体（官方 chat_template 渲染）
@@ -55,14 +55,14 @@ paper2_repro_kit/
 ├── .gitignore                       # paths.yaml / ds_env.json / 产物 不入库
 ├── configs/
 │   ├── paths.yaml.example           # 全部路径/模型名/环境名集中配置（复制为 paths.yaml 使用）
-│   └── ds_env.json.example          # 链生成 API 凭据模板（复制为 ds_env.json，绝不上 git）
+│   └── ds_env.json.example          # 链生成 API 凭据模板（仅重新生产链时需要；直接下载 HF 数据则不需要）
 ├── data/
 │   ├── sample_trans_data.py         # 从原始 jsonl 采样 15K（seed 42 分层，自检断言 id 清单）
 │   ├── trans_zhen_15k_ids.txt       # 51 上已建 ZH-EN 15K 的真实 id 清单（15,000 行）
 │   ├── trans_enzh_15k_ids.txt       # 51 上已建 EN-ZH 15K 的真实 id 清单（15,000 行）
-│   ├── gen_cpr_chain.py             # 三阶段 C-P-R 链生成（flash API，四道闸口，双端点格式）
-│   ├── build_remaining_input.py     # 链生成重试配方：pool 中尚未产链的行
-│   └── build_retry_input.py         # 链生成重试配方：.dropped → 补产输入
+│   ├── gen_cpr_chain.py             # 三阶段 C-P-R 链生成（可选，仅重新生产时用；默认用 HF 已发布链）
+│   ├── build_remaining_input.py     # （可选）链生成重试配方：pool 中尚未产链的行
+│   └── build_retry_input.py         # （可选）链生成重试配方：.dropped → 补产输入
 ├── train/
 │   ├── render_sft_dataset.py        # canonical 链 → 6 变体 SFT 数据包（官方 chat_template）
 │   ├── train_timt_sft.py            # 全参 SFT（8bit Adam + DeepSpeed，mm_token_type_ids）
@@ -94,7 +94,12 @@ paper2_repro_kit/
 - 环境：`qwen3vl_eval`（torch 2.7.1+cu126 / transformers 5.21.0 / peft / accelerate / bnb /
   flash-attn 2.8.3 已装；**deepspeed 未装**——ZeRO-3 前必须 `pip install deepspeed`，见 Step 1）；
   `comet_eval`（transformers 4.57.6 + unbabel-comet 2.2.7，COMET 专用）。
-- flash API 凭据（链生成）：复制 `configs/ds_env.json.example` → `configs/ds_env.json` 填 key。
+- flash API 凭据（**仅当需要重新生产 C-P-R 链时需要**，直接用 HF 已发布数据则不需要）：
+  复制 `configs/ds_env.json.example` → `configs/ds_env.json` 填 key。
+- 已发布数据（推荐直接用）：HF 数据集
+  [quisso/timt_reproduction](https://huggingface.co/datasets/quisso/timt_reproduction)
+  （trans_zhen_15k.jsonl / trans_enzh_15k.jsonl / cpr_chains_zhen.jsonl / cpr_chains_enzh.jsonl；
+  图片按行内 `img` 字段从 gated 官方 MIT-10M 自取）。下载命令见 Step 3。
 
 ---
 
@@ -112,7 +117,7 @@ rsync -avz --exclude '.git' -e 'ssh -p 2222' \
 # 51 上：
 cd /mnt/sdb/zwr/Image2Text/paper2_repro_kit
 cp configs/paths.yaml.example configs/paths.yaml        # 按实况核对（缺省值即 51 真实路径）
-cp configs/ds_env.json.example configs/ds_env.json      # 填入真实 api_key（该文件已被 .gitignore 排除）
+cp configs/ds_env.json.example configs/ds_env.json      # 可选：仅重新生产链时需要（文件已被 .gitignore 排除）
 chmod 600 configs/ds_env.json
 mkdir -p /mnt/sdb/zwr/tmp && export TMPDIR=/mnt/sdb/zwr/tmp
 ```
@@ -145,9 +150,38 @@ cd $KIT
 # 期望输出两行 [check-ids] PASS。2026-12-07 已在 51 上实测与 J0 已建文件逐位一致（python 3.10.12）。
 # 注意：random.sample 结果依赖 Python 版本；自检失败先用 51 系统 python3（3.10.12）复跑。
 # 日常直接复用已建文件：$WORK/data/mit10m_{zhen,enzh}_15k.jsonl（与 repro 输出同 id 集）。
+# 或从 HF 下载（与已建文件同 id 集）：见 Step 3。
 ```
 
-### Step 3 · C-P-R 链生成（0 GPU，flash API，成本 ≈ 90K 调用 / 150–450 元）
+### Step 3 · 获取 C-P-R 链数据（0 GPU，推荐：从 HF 直接下载）
+
+**已发布的成品数据**（推荐，无需 flash API 成本）：
+- HF 数据集 [quisso/timt_reproduction](https://huggingface.co/datasets/quisso/timt_reproduction)；
+- 文件：`trans_zhen_15k.jsonl` / `trans_enzh_15k.jsonl`（池，Direct/SimpleCoT 用）、
+  `cpr_chains_zhen.jsonl` / `cpr_chains_enzh.jsonl`（CPR 用；覆盖率 ZH-EN 14,487 / EN-ZH 14,925）。
+
+```bash
+cd $KIT
+HF_ENDPOINT=https://hf-mirror.com HF_TOKEN=$(cat ~/.cache/huggingface/token) \
+  /home/zwr/data/anaconda3/envs/qwen3vl_eval/bin/hf download quisso/timt_reproduction \
+  --repo-type dataset --local-dir $WORK/data/hf_timt_repro
+ln -sf $WORK/data/hf_timt_repro/trans_zhen_15k.jsonl $WORK/data/mit10m_zhen_15k.jsonl
+ln -sf $WORK/data/hf_timt_repro/trans_enzh_15k.jsonl $WORK/data/mit10m_enzh_15k.jsonl
+ln -sf $WORK/data/hf_timt_repro/cpr_chains_zhen.jsonl $WORK/data/mit10m_cpr_zhen_all.jsonl
+ln -sf $WORK/data/hf_timt_repro/cpr_chains_enzh.jsonl $WORK/data/mit10m_cpr_enzh_all.jsonl
+# 链行字段: {id, img, src_lang, tgt_lang, difficulty, cate_id, src_text, tgt_text,
+#            cognition, perception, trans}（canonical，spec §2.4）
+# 注意：HF 版本的行内图片字段为 "img"（MIT-10M 官方相对路径），渲染脚本已兼容 img/img_path 双字段，
+#       但 51 本地必须先把相对路径解析成可打开的本地路径（见 Step 4 的 img 前缀说明）。
+```
+
+> **图片路径说明**：HF 发布的 `img` 是 MIT-10M 官方相对路径（如 `zh/05/ce/zh_10873677.jpg`）。
+> 在 51 上渲染/训练前需映射到本地解压目录（51 解压图在
+> `/home/zwr/sdb/Image2Text/dataset/raw_train/MIT-10M/images/{zh,en}/`，平铺文件名）。
+> 渲染脚本的 `--img-prefix` 参数完成该映射（先试 prefix+原路径，再试 prefix+首段目录+文件名）；
+> Step 4 命令已带该参数。
+
+### Step 3 附录 · 重新生产 C-P-R 链（可选，flash API，成本 ≈ 90K 调用 / 150–450 元）
 
 三阶段管线（spec §2.2，论文 Fig.3 同构）：Step1 仅图像→`<cognition>`（禁读字）→
 Step2 图像+OCR+cognition→`<perception>`（必须对齐 OCR）→ Step3 图像+OCR+译文→`<trans>`。
@@ -181,10 +215,10 @@ cat $WORK/data/cpr_enzh.jsonl $WORK/data/cpr_enzh_retry.jsonl \
 #            cognition, perception, trans}（canonical，spec §2.4）
 ```
 
-> **51 当前生产状态（2026-12-07，未冻结）**：ZH 已合并 14,223/15,000（777 条补产中）；
-> EN-ZH 首轮 1,936 + 补产 9,073（进行中）。**老批次链行的 `img_path` 为 None**（已修 bug 只影响
-> 新批次）——渲染时必须带 `--pool` 回填（Step 4 已含）。数据泄漏纪律：链生成只用 train 分片，
-> MMTIT/MIT-10M test/PATIMT test 的任何图绝不进入。
+> **51 链生产状态（2026-12-07，已冻结并发布 HF）**：ZH-EN 14,487 / EN-ZH 14,925（闸口失败
+> 的硬样本已省略）。旧批次链行 `img_path=None` 的 bug 只影响 51 历史产物；HF 发布版已修复并带
+> 官方相对 `img` 字段。数据泄漏纪律：全部数据只来自 MIT-10M train 分片，MMTIT/MIT-10M test/
+> PATIMT test 的任何图绝不进入。
 
 ### Step 4 · 渲染 6 个 SFT 数据包（0 GPU）
 
@@ -199,11 +233,13 @@ for B in qwen3vl_4b qwen35_4b; do
     $PY train/render_sft_dataset.py \
         --chains $WORK/data/mit10m_cpr_zhen_all.jsonl \
         --pool $WORK/data/mit10m_zhen_15k.jsonl \
+        --img-prefix /home/zwr/sdb/Image2Text/dataset/raw_train/MIT-10M/images \
         --base-key models.$B --variant $V \
         --out $WORK/data/sft_${B}_${V}_zhen.jsonl
     $PY train/render_sft_dataset.py \
         --chains $WORK/data/mit10m_cpr_enzh_all.jsonl \
         --pool $WORK/data/mit10m_enzh_15k.jsonl \
+        --img-prefix /home/zwr/sdb/Image2Text/dataset/raw_train/MIT-10M/images \
         --base-key models.$B --variant $V \
         --out $WORK/data/sft_${B}_${V}_enzh.jsonl
   done
