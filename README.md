@@ -1,0 +1,420 @@
+# TIMT 复现套件：CPR-Trans 式图文翻译 SFT（Direct / SimpleCoT / CPR）
+
+> 本套件可从零复现「CPR-Trans 式图文翻译 SFT」的完整训练线：
+> **6 变体 = {Qwen3-VL-4B-Instruct, Qwen3.5-4B} × {Direct, SimpleCoT, CPR}**，
+> 训练数据 = MIT-10M 中英子集 30K（ZH-EN 15K + EN-ZH 15K，seed 42，easy/medium/hard = 4,500/4,500/6,000），
+> 评测 = MMTIT-Bench（charBLEU/charChrF/可选 COMET）+ MIT-10M test + OCRMT30K。
+> 口径与规格书完全对齐：`paper2_litreview/timt_reproduction_data_spec.md`（v2）+
+> `timt_reproduction_plan.md` + `ops/exec_runbook_w1.md` + `实验记录.md`。
+>
+> 目标机：59.77.5.51（A6000-2）。**所有命令均为 51 机上可直接粘贴执行的命令。**
+
+---
+
+## 0. 一页总览
+
+```
+原始 MIT-10M ZH-EN / EN-ZH jsonl (211,660 / 349,690 行)
+   │  sample_trans_data.py（seed 42，难度分层 4,500/4,500/6,000，自检与已建 id 清单逐位一致）
+   ▼
+15K × 2 pool（= 51 上 J0 已建的两份，id 清单随套件发布：data/trans_{zhen,enzh}_15k_ids.txt）
+   │  gen_cpr_chain.py（三阶段 C-P-R，flash 多模态 API，四道闸口 G1）
+   ▼
+canonical 链文件（只存一次：cognition/perception/trans + 池字段）
+   │  render_sft_dataset.py --base-key {qwen3vl_4b,qwen35_4b} × 3 变体（官方 chat_template 渲染）
+   ▼
+6 个 SFT 数据包（同一 30K 池，仅 assistant 目标不同 → Direct/SimpleCoT/CPR 只差目标文本）
+   │  train_timt_sft.py（全参，8bit Adam / DeepSpeed ZeRO-3，flash-attn2，768px）
+   ▼
+6 个双语单模型 checkpoint（30K 混合 3 epochs，lr 3e-5）
+   │  infer_timt.py（<answer> 提取 + 结构率检查，enable_thinking=False，greedy）
+   ▼
+eval_mmtit.py / eval_mit10m.py / eval_ocr30k.py（charBLEU/charChrF 顺序不变实现；COMET 可选）
+```
+
+四范式 assistant 目标（spec §2.3，逐字）：
+
+| 变体 | assistant 目标 | 依据 |
+|---|---|---|
+| **Direct** | `{tgt_text}`（纯译文，无标签） | 论文 "only the final translation label" |
+| **SimpleCoT** | `<think>{src_text}</think><answer>{tgt_text}</answer>` | 论文 "OCR 拼接、无显式推理痕迹"（重建假设，见 spec §2.3 注） |
+| **CPR** | `<think><cognition>…</cognition><perception>…</perception><trans>…</trans></think><answer>{tgt_text}</answer>` | 论文 §4.2 逐字 |
+
+评测口径（spec §3.3 统一提取器，跨基座同一套）：Direct 取全输出；SimpleCoT/CPR 取
+`<answer>…</answer>`（回退：`</think>` 后缀 → 全输出并记告警）——对齐论文 §3.4
+"only the final translation text is evaluated, excluding intermediate reasoning traces"。
+
+---
+
+## 1. 目录结构
+
+```
+paper2_repro_kit/
+├── README.md                        # 本文件
+├── kit_paths.py                     # 共用配置加载器（所有脚本读 configs/paths.yaml）
+├── .gitignore                       # paths.yaml / ds_env.json / 产物 不入库
+├── configs/
+│   ├── paths.yaml.example           # 全部路径/模型名/环境名集中配置（复制为 paths.yaml 使用）
+│   └── ds_env.json.example          # 链生成 API 凭据模板（复制为 ds_env.json，绝不上 git）
+├── data/
+│   ├── sample_trans_data.py         # 从原始 jsonl 采样 15K（seed 42 分层，自检断言 id 清单）
+│   ├── trans_zhen_15k_ids.txt       # 51 上已建 ZH-EN 15K 的真实 id 清单（15,000 行）
+│   ├── trans_enzh_15k_ids.txt       # 51 上已建 EN-ZH 15K 的真实 id 清单（15,000 行）
+│   ├── gen_cpr_chain.py             # 三阶段 C-P-R 链生成（flash API，四道闸口，双端点格式）
+│   ├── build_remaining_input.py     # 链生成重试配方：pool 中尚未产链的行
+│   └── build_retry_input.py         # 链生成重试配方：.dropped → 补产输入
+├── train/
+│   ├── render_sft_dataset.py        # canonical 链 → 6 变体 SFT 数据包（官方 chat_template）
+│   ├── train_timt_sft.py            # 全参 SFT（8bit Adam + DeepSpeed，mm_token_type_ids）
+│   ├── infer_timt.py                # MMTIT/MIT-10M/OCR30K 推理 + <answer> 提取 + 结构率
+│   ├── ds_config_zero3.json         # DeepSpeed ZeRO-3 配置
+│   └── smoke_driver.sh              # 每基座微步冒烟（等空卡排队 + §3.4 结构率验收）
+├── eval/
+│   ├── eval_mmtit.py                # MMTIT-Bench 中英两向 charBLEU/charChrF（顺序不变）
+│   ├── eval_mit10m.py               # MIT-10M test（含 easy/medium/hard 分层）
+│   └── eval_ocr30k.py               # OCRMT30K v2.0（中→英 3,449 张）
+└── env/
+    └── setup_env.sh                 # 训练+评测环境安装（pip 版本清单，与 51 实测一致）
+```
+
+---
+
+## 2. 前置条件
+
+- 服务器 59.77.5.51（port 2222，用户 zwr）：密码认证（见 §纪律）。
+- 数据资产（全部已在机，只读复用）：
+  | 资产 | 路径（见 configs/paths.yaml.example） |
+  |---|---|
+  | MIT-10M 原始 | `/home/zwr/sdb/Image2Text/dataset/raw_train/MIT-10M/{ZH-EN,EN-ZH}.jsonl` |
+  | 已建 15K×2 | `/mnt/sdb/zwr/Image2Text/paper2_work/data/mit10m_{zhen,enzh}_15k.jsonl` |
+  | MMTIT-Bench | `/home/zwr/data/mt_project/data/mmtit_bench/{annotation.jsonl,images/images/}` |
+  | MIT-10M test ZH | `/mnt/sdb/zwr/Image2Text/paper2_work/data/mit10m_test_ZH.jsonl` + `mit10m_test_imgs/`（100 张已抽取） |
+  | OCRMT30K v2.0 | `dataset/mc_tit/ocrmt30k_data/v2.0/after_proprecess/before_tok_bpe/`（test 3,449 张清单+干净参考译文）；图在 `dataset/OCRMT30K_hf/whole_image_v2.zip` |
+  | 基座权重 | `/home/zwr/data/mt_project/models/{Qwen3-VL-4B-Instruct,Qwen3.5-4B}` |
+- 环境：`qwen3vl_eval`（torch 2.7.1+cu126 / transformers 5.21.0 / peft / accelerate / bnb /
+  flash-attn 2.8.3 已装；**deepspeed 未装**——ZeRO-3 前必须 `pip install deepspeed`，见 Step 1）；
+  `comet_eval`（transformers 4.57.6 + unbabel-comet 2.2.7，COMET 专用）。
+- flash API 凭据（链生成）：复制 `configs/ds_env.json.example` → `configs/ds_env.json` 填 key。
+
+---
+
+## 3. 分步命令（从零到出数字）
+
+> 约定：`$KIT` = 套件在本机（51）上的路径；`WORK=/mnt/sdb/zwr/Image2Text/paper2_work`（自有目录）。
+> 所有长任务先 `export TMPDIR=/mnt/sdb/zwr/tmp`（51 根分区 /tmp 100% 满的教训）。
+
+### Step 0 · 部署套件 + 配置
+
+```bash
+# 在本地把套件文件夹 rsync 到 51 自有目录（勿改 51 上任何现有文件，只新增套件目录）
+rsync -avz --exclude '.git' -e 'ssh -p 2222' \
+    paper2_repro_kit/ zwr@59.77.5.51:/mnt/sdb/zwr/Image2Text/paper2_repro_kit/
+# 51 上：
+cd /mnt/sdb/zwr/Image2Text/paper2_repro_kit
+cp configs/paths.yaml.example configs/paths.yaml        # 按实况核对（缺省值即 51 真实路径）
+cp configs/ds_env.json.example configs/ds_env.json      # 填入真实 api_key（该文件已被 .gitignore 排除）
+chmod 600 configs/ds_env.json
+mkdir -p /mnt/sdb/zwr/tmp && export TMPDIR=/mnt/sdb/zwr/tmp
+```
+
+### Step 1 · 环境（缺什么装什么）
+
+```bash
+bash env/setup_env.sh   # 建 qwen3vl_eval + comet_eval；51 已有则只补 deepspeed
+# 51 实况（2026-12-07 核验）：qwen3vl_eval 已具备 torch 2.7.1+cu126 / transformers 5.21.0 /
+# peft / accelerate / bitsandbytes / flash-attn；仅缺 deepspeed：
+/home/zwr/data/anaconda3/envs/qwen3vl_eval/bin/pip install deepspeed==0.16.4
+# 自检：
+/home/zwr/data/anaconda3/envs/qwen3vl_eval/bin/python -c 'import torch,transformers,flash_attn,bitsandbytes,deepspeed;print("env OK")'
+```
+
+### Step 2 · 数据采样复现与自检（0 GPU，~1 分钟）
+
+用套件脚本从原始 jsonl 复现 15K×2，并与已导出 id 清单逐位断言（含顺序）：
+
+```bash
+cd $KIT
+/home/zwr/data/anaconda3/envs/qwen3vl_eval/bin/python data/sample_trans_data.py \
+    --jsonl-key data.mit10m_raw_zh_en \
+    --check-ids data/trans_zhen_15k_ids.txt \
+    --out $WORK/data/mit10m_zhen_15k_repro.jsonl
+/home/zwr/data/anaconda3/envs/qwen3vl_eval/bin/python data/sample_trans_data.py \
+    --jsonl-key data.mit10m_raw_en_zh --filter-split train \
+    --check-ids data/trans_enzh_15k_ids.txt \
+    --out $WORK/data/mit10m_enzh_15k_repro.jsonl
+# 期望输出两行 [check-ids] PASS。2026-12-07 已在 51 上实测与 J0 已建文件逐位一致（python 3.10.12）。
+# 注意：random.sample 结果依赖 Python 版本；自检失败先用 51 系统 python3（3.10.12）复跑。
+# 日常直接复用已建文件：$WORK/data/mit10m_{zhen,enzh}_15k.jsonl（与 repro 输出同 id 集）。
+```
+
+### Step 3 · C-P-R 链生成（0 GPU，flash API，成本 ≈ 90K 调用 / 150–450 元）
+
+三阶段管线（spec §2.2，论文 Fig.3 同构）：Step1 仅图像→`<cognition>`（禁读字）→
+Step2 图像+OCR+cognition→`<perception>`（必须对齐 OCR）→ Step3 图像+OCR+译文→`<trans>`。
+四道闸口（G1）：三段非空无残留 / perception 转写召回 ≥0.7 / cognition 禁读字
+（ZH 源文字符 LCS≥5 或汉字≥8；EN 源文词级 LCS≥4）/ 失败重试 1 次仍败丢弃（目标 <5%）。
+
+```bash
+cd $KIT
+# 3a. 试产 500（G1 前哨：数小时）→ 人工抽检 20 条（链合理/阶段隔离/perception 忠实 OCR）
+/home/zwr/data/anaconda3/envs/qwen3vl_eval/bin/python data/gen_cpr_chain.py \
+    --in $WORK/data/mit10m_zhen_15k.jsonl \
+    --out $WORK/data/cpr_trial500.jsonl --limit 500 --concurrency 12
+# 3b. 全量 ZH-EN（排除已产）+ EN-ZH（可并行两个终端）
+/home/zwr/data/anaconda3/envs/qwen3vl_eval/bin/python data/build_remaining_input.py \
+    $WORK/data/mit10m_zhen_15k.jsonl $WORK/data/cpr_trial500.jsonl $WORK/data/zhen_remaining.jsonl
+/home/zwr/data/anaconda3/envs/qwen3vl_eval/bin/python data/gen_cpr_chain.py \
+    --in $WORK/data/zhen_remaining.jsonl --out $WORK/data/cpr_zhen_rest.jsonl --concurrency 12
+/home/zwr/data/anaconda3/envs/qwen3vl_eval/bin/python data/gen_cpr_chain.py \
+    --in $WORK/data/mit10m_enzh_15k.jsonl --out $WORK/data/cpr_enzh.jsonl --concurrency 12
+# 3c. 重试配方（用 .dropped 反查 pool 补产；可迭代到丢弃率 <5%）
+/home/zwr/data/anaconda3/envs/qwen3vl_eval/bin/python data/build_retry_input.py \
+    $WORK/data/mit10m_zhen_15k.jsonl $WORK/data/cpr_zhen_rest.jsonl.dropped $WORK/data/zhen_retry_in.jsonl
+/home/zwr/data/anaconda3/envs/qwen3vl_eval/bin/python data/gen_cpr_chain.py \
+    --in $WORK/data/zhen_retry_in.jsonl --out $WORK/data/cpr_zhen_retry.jsonl --concurrency 12
+# 3d. 合并（ZH / EN-ZH 同理）
+cat $WORK/data/cpr_trial500.jsonl $WORK/data/cpr_zhen_rest.jsonl $WORK/data/cpr_zhen_retry.jsonl \
+    > $WORK/data/mit10m_cpr_zhen_all.jsonl
+cat $WORK/data/cpr_enzh.jsonl $WORK/data/cpr_enzh_retry.jsonl \
+    > $WORK/data/mit10m_cpr_enzh_all.jsonl
+# 链行字段: {id, img_path, src_lang, tgt_lang, difficulty, cate_id, src_text, tgt_text,
+#            cognition, perception, trans}（canonical，spec §2.4）
+```
+
+> **51 当前生产状态（2026-12-07，未冻结）**：ZH 已合并 14,223/15,000（777 条补产中）；
+> EN-ZH 首轮 1,936 + 补产 9,073（进行中）。**老批次链行的 `img_path` 为 None**（已修 bug 只影响
+> 新批次）——渲染时必须带 `--pool` 回填（Step 4 已含）。数据泄漏纪律：链生成只用 train 分片，
+> MMTIT/MIT-10M test/PATIMT test 的任何图绝不进入。
+
+### Step 4 · 渲染 6 个 SFT 数据包（0 GPU）
+
+同一份 canonical 链文件 → 每基座官方 `apply_chat_template(tokenize=False, add_generation_prompt=True,
+enable_thinking=False)` 渲染；Direct/SimpleCoT/CPR 只差目标文本、样本完全同源（spec §2.4/§3）：
+
+```bash
+cd $KIT
+PY=/home/zwr/data/anaconda3/envs/qwen3vl_eval/bin/python
+for B in qwen3vl_4b qwen35_4b; do
+  for V in direct simplecot cpr; do
+    $PY train/render_sft_dataset.py \
+        --chains $WORK/data/mit10m_cpr_zhen_all.jsonl \
+        --pool $WORK/data/mit10m_zhen_15k.jsonl \
+        --base-key models.$B --variant $V \
+        --out $WORK/data/sft_${B}_${V}_zhen.jsonl
+    $PY train/render_sft_dataset.py \
+        --chains $WORK/data/mit10m_cpr_enzh_all.jsonl \
+        --pool $WORK/data/mit10m_enzh_15k.jsonl \
+        --base-key models.$B --variant $V \
+        --out $WORK/data/sft_${B}_${V}_enzh.jsonl
+  done
+done
+# 每行: {id, img_path, prompt_text, answer, variant, src_lang, tgt_lang}
+```
+
+### Step 5 · 每基座微步冒烟（1 卡，spec §3.4 验收，SFT 前必过）
+
+`smoke_driver.sh` 自动等空卡、顺序跑 qwen35_cpr → qwen35_direct → qwen3vl_cpr（每项 50 步 +
+20 条结构检查，断点可重入）。验收判据已写死在脚本里：
+
+| 冒烟 | 判据 |
+|---|---|
+| CPR | `<think>…</think><answer>…</answer>` 结构率 ≥95%（think_rate）且 `<answer>` 提取 ≥98%（answer_rate） |
+| Direct | `<think>` 泄漏率 ≤5% |
+| 全部 | `enable_thinking=False` 下无原生 `...` 包装；训练日志含 "SFT DONE" |
+
+```bash
+cd $WORK
+nohup bash $KIT/train/smoke_driver.sh > logs/smoke_driver.out 2>&1 &
+# 日志：logs/smoke_driver.log；state：logs/smoke_driver.state；各冒烟明细：logs/smoke_<name>.log
+```
+
+### Step 6 · 全量 SFT（4 卡 ZeRO-3；6 变体串行，watcher/空卡纪律见 §4）
+
+超参对齐论文（全参、3 epochs、lr 3e-5、报最终 checkpoint）+ 本地约束（768px、grad ckpt、
+flash-attn2、warmup 3%、cosine、每 200 步存点 + resume 开关）：
+
+```bash
+cd $KIT
+PY=/home/zwr/data/anaconda3/envs/qwen3vl_eval/bin/python
+export TMPDIR=/mnt/sdb/zwr/tmp
+# 每个变体一条（双语 30K 单模型 = ZH+EN 两个渲染包一起喂）：
+$PY train/train_timt_sft.py --base-key models.qwen35_4b \
+    --train $WORK/data/sft_qwen35_4b_cpr_zhen.jsonl $WORK/data/sft_qwen35_4b_cpr_enzh.jsonl \
+    --variant cpr --out $WORK/models/timt_sft/qwen35_cpr \
+    --epochs 3 --lr 3e-5 --batch 2 --accum 4 \
+    --deepspeed train/ds_config_zero3.json --save-steps 200 \
+    > $WORK/logs/train_qwen35_cpr.log 2>&1
+# 队列顺序：qwen35_4b×3 → qwen3vl_4b×3（对应 spec §4 矩阵，全部必做）
+# 单卡冒烟命令见 §4（batch1 ≈130s/步 的教训——只用于 50 步冒烟）
+```
+
+### Step 7 · 推理（1 卡/模型；MMTIT ≈ 3–6h、MIT-10M ≈ 10–20min、OCR30K ≈ 2–4h）
+
+```bash
+cd $KIT
+PY=/home/zwr/data/anaconda3/envs/qwen3vl_eval/bin/python
+MOD=$WORK/models/timt_sft/qwen35_cpr; VAR=cpr
+# 7a. MMTIT 两向（论文 Fig-1 prompt，greedy，enable_thinking=False）
+for D in other2zh other2en; do
+  $PY train/infer_timt.py --model $MOD --variant $VAR --mode mmtit --direction $D \
+      --out $WORK/preds/mmtit_qwen35_cpr_$D.jsonl
+done
+# 7b. MIT-10M test ZH→EN 100 条（EN→ZH 需先解决 EN 测试图，见 §6 风险 R1）
+$PY train/infer_timt.py --model $MOD --variant $VAR --mode mit10m \
+    --src-lang ZH --tgt-lang EN --out $WORK/preds/mit_zhen_qwen35_cpr.jsonl
+# 7c. OCRMT30K（先只抽取 3,449 张 test 图，勿整包 30K 解压）
+python3 - <<'PY'
+import zipfile
+names = [l.strip() for l in open("/mnt/sdb/zwr/Image2Text/dataset/mc_tit/ocrmt30k_data/v2.0/after_proprecess/before_tok_bpe/image_test.txt")]
+out = "/mnt/sdb/zwr/Image2Text/paper2_work/data/ocrmt30k_test_imgs"
+z = zipfile.ZipFile("/mnt/sdb/zwr/Image2Text/dataset/OCRMT30K_hf/whole_image_v2.zip")
+for n in names:
+    z.extract(f"whole_image_v2/{n}", out)
+print("extracted", len(names))
+PY
+# 把 paths.yaml 的 data.ocrmt30k_images_dir 设为
+#   /mnt/sdb/zwr/Image2Text/paper2_work/data/ocrmt30k_test_imgs/whole_image_v2
+$PY train/infer_timt.py --model $MOD --variant $VAR --mode ocr30k \
+    --out $WORK/preds/ocr30k_qwen35_cpr.jsonl
+# Direct 变体 --variant direct；输出行 {id, pred, raw, variant, mode}，pred 即计分译文
+```
+
+### Step 8 · 评测（charBLEU/charChrF 主指标；COMET 可选，需 comet_eval 环境）
+
+```bash
+cd $KIT
+PY=/home/zwr/data/anaconda3/envs/qwen3vl_eval/bin/python
+CPY=/home/zwr/data/anaconda3/envs/comet_eval/bin/python
+# 8a. MMTIT（--selftest 当场验证顺序不变性）
+$PY eval/eval_mmtit.py --pred $WORK/preds/mmtit_qwen35_cpr_other2zh.jsonl \
+    --direction other2zh --selftest
+$PY eval/eval_mmtit.py --pred $WORK/preds/mmtit_qwen35_cpr_other2en.jsonl \
+    --direction other2en --selftest
+# 8b. MIT-10M（含 easy/medium/hard 分层）
+$PY eval/eval_mit10m.py --pred $WORK/preds/mit_zhen_qwen35_cpr.jsonl \
+    --src-lang ZH --tgt-lang EN --selftest
+# 8c. OCRMT30K
+$PY eval/eval_ocr30k.py --pred $WORK/preds/ocr30k_qwen35_cpr.jsonl --selftest
+# 8d. 同一文件加 COMET 列（wmt22-comet-da，必须 comet_eval 环境；训练 env 5.21 与 comet 不兼容）
+$CPY eval/eval_mmtit.py --pred $WORK/preds/mmtit_qwen35_cpr_other2zh.jsonl \
+    --direction other2zh --comet
+```
+
+**结果落位口径**（plan §4.3 / spec §4）：主指标 COMET + charBLEU/charChrF；
+对比行 = 零样本 → Direct → SimpleCoT → CPR 同数据同基座算 delta；论文官方数字仅作 †† 参考行
+（基座+数据均不同，脚注声明）。
+
+---
+
+## 4. GPU 需求与实测步时（教训内建）
+
+- **单卡全参 4B 的教训**：batch=1、accum=16、768px 时 ≈ **130s/步**（参考实现无
+  causal-conv1d/flash-linear-attention 内核）；按 30K×3ep/eff32 ≈ 2,813 步折算单卡 ≈ **4 天+/次**，
+  6 次 ≈ 25 天+ —— 不可行。参考点：judge LoRA SFT（无内核）≈ 85s/步。
+- **推荐：4×A6000 ZeRO-3**（`train/ds_config_zero3.json`）+ flash-attn2 + grad ckpt +
+  batch2×accum4（eff batch 32）→ 预估 5–15s/步 → 每次 ≈ **4–12 小时**，6 次合计 ≈ **1–3 GPU-天**
+  （保守按计划 6–12 GPU-天 折算入排期）。显存仍紧则 batch1×accum8。
+- **空卡纪律**（铁律，沿用实验记录）：动手前 `nvidia-smi` 双层确认（显存 <1000MiB **且**无
+  compute 进程）；只用空卡；**绝不打断/杀死他人进程，只允许终止自己发起的进程**；51 GPU7 已掉卡
+  勿调度；只写 `$WORK` 等自有目录。长任务一律 nohup + 日志；每 200 步存点 + `--resume` 断点续训。
+- 51 根分区 **/tmp 100% 满**：所有任务先 `export TMPDIR=/mnt/sdb/zwr/tmp`（套件 smoke_driver
+  已自动设置）。
+- 中断/过拟合预案：val loss 发散降 2 epochs 并记录；双语互扰退分方向双模型（spec R16，W2 末
+  500 步对照定案）。
+
+---
+
+## 5. 已知坑列表（全部写进脚本/文档，勿踩）
+
+1. **transformers 5.21 静默忽略 `size={"longest_edge":…}` kwarg** → 一律
+   `processor.image_processor.size = {...}` 属性赋值，并看 `[budget-probe] pixel_values` 形状确认生效。
+2. **Qwen3.5 训练需 `mm_token_type_ids`**：由 processor 生成（collate 里答案段置 0），且
+   `labels.masked_fill(mm_token_type_ids == 1, -100)` 掩掉图像 token；Qwen3-VL-4B 无此字段时
+   collate 自动退化为全 0。
+3. **collate 拼接的 BOS 陷阱**：answer 单独 tokenize 会带第二个 BOS，collate 已剥掉（见
+   train_timt_sft.py 注释）；不要"优化"掉这行。
+4. **flash-attn**：训练 `attn_implementation="flash_attention_2"`（51 已装 2.8.3，失败自动回退
+   sdpa 并在日志告警）；`gradient_checkpointing` 必须同时 `use_cache=False`（GRPO 血泪，SFT 同防）。
+5. **transformers 5.21 弃用参数**：`evaluation_strategy` → `eval_strategy`（脚本已用新名）；
+   训练模板 `enable_thinking=False` 传参失败会自动回退无参版本（日志可见）。
+6. **sacrebleu `tokenize="zh"` 顺序依赖 bug**（同批正序 61.09 vs 倒序 9.30）→ 一律用套件内
+   charBLEU/charChrF 自实现（每个 eval 脚本带 `--selftest` 当场验证正序=乱序）。
+7. **COMET 与 transformers 5.21 不兼容**（xlmr `expected 3, got 2`）→ COMET 必须用
+   `comet_eval` 环境（transformers 4.57.6），主指标 charBLEU/charChrF 任意 python 可跑。
+8. **deepspeed 未随 qwen3vl_eval 装**（2026-12-07 核验）→ ZeRO-3 前 `pip install deepspeed==0.16.4`。
+9. **推理 `enable_thinking=False`**：两基座均为 Qwen3 系 hybrid-thinking；复现训练不用原生
+   thinking（链作为普通 assistant 文本训练，spec §3.1），推理关原生包装、靠习得输出标签。
+10. **51 老批次链行 `img_path=None`**（12-06 前 bug）→ 渲染必须 `--pool` 按 id 回填（Step 4）。
+11. **OCRMT30K 参考译文**要用 `before_tok_bpe/ocr_en_test.txt`（干净版）；`after_tok_bpe` 的是
+    BPE 小写文本（含 `@@`），勿用。
+12. **MIT-10M test 图片**：jsonl 的 img 是相对路径；套件 infer 先试 `<imgdir>/相对路径` 再回退
+    `<imgdir>/<basename>`（51 上 100 张 zh 图是平铺目录）。
+13. **Python 版本与采样一致性**：`random.sample` 结果依赖解释器版本；id 自检失败时用 51 系统
+    python3（3.10.12）复跑（建库同版，已实测逐位一致）。
+
+---
+
+## 6. 未解决风险 / 待用户事项（继承 plan 风险表）
+
+- **R1 EN-ZH 评测被卡**：MIT-10M en.zip 分卷自 11-04 停滞 → EN-ZH 测试图不可用。EN test jsonl
+  可从 HF gated 下（hf-mirror，token 在 51 `~/.cache/huggingface/token`）：
+  `HF_ENDPOINT=https://hf-mirror.com HF_TOKEN=$(cat ~/.cache/huggingface/token) \
+   hf download liboaccn/MIT-10M test/EN.jsonl --local-dir $WORK/data/mit10m_test_en`；
+  但图片仍需用户恢复 en.zip 或另取源。**ZH-EN 方向先行不受影响**。
+- **R2/R3 GPU 掉卡/他人占卡**：每 200 步存点 + resume；夜间/周末窗口排队；watcher 模式见
+  smoke_driver.sh 的 find_free_gpu 实现。
+- **R14 SimpleCoT 为重建假设**：论文补充材料不可达，开工前请对照论文图 2/补充材料复核（spec §2.3）。
+- **R17 基座差异**：论文在 Qwen2.5-VL-3B/7B 上报分；我们只在自家 4B 基座算同数据 delta，官方
+  数字标 †† 并在论文脚注声明。
+
+---
+
+## 7. 验证状态（本套件每项命令的验证等级）
+
+| 项 | 语法检查 | 干跑/自检 | 实测（51 上） | 说明 |
+|---|---|---|---|---|
+| sample_trans_data.py | py_compile ✓ | 本地合成数据全流程 ✓ | **id 复现逐位一致 ✓**（2026-12-07 实测） | 纯 stdlib |
+| gen_cpr_chain.py | py_compile ✓ | 闸口函数单测 + 双端点解析 ✓ | J1/J1b 版已产 14,223+11,008 条 ✓（本套件仅加 config/端点层） | API 调用本身未在套件内重跑 |
+| build_{remaining,retry}_input.py | py_compile ✓ | 本地合成数据 ✓ | 51 上同款已用于补产 ✓ | |
+| render_sft_dataset.py | py_compile ✓ | 合成数据全流程（fake processor：`--pool` 回填 / cpr 缺链跳过 / 三变体目标文本）✓ | 51 版渲染过 6 个 trial 包 ✓；`--pool` 回填为新增，待实跑 | 依赖 transformers |
+| train_timt_sft.py | py_compile ✓ | --help stub（argparse/配置默认值）✓ | **未实跑**（0 空卡）；collate 修改（BOS 剥离 + mask）为新增 | 依赖 GPU |
+| infer_timt.py | py_compile ✓ | --help stub + extract_answer 四通道单测 ✓ | 51 版（mmtit 模式）已跑通 20 条冒烟 ✓；ocr30k/mit10m 图片解析为新增 | |
+| smoke_driver.sh | bash -n ✓ | 结构率判定 awk 单测 ✓ | 51 v2 版驻留待空卡；本套件版（读 paths.yaml）未实跑 | |
+| eval_{mmtit,mit10m,ocr30k}.py | py_compile ✓ | 合成数据全流程 + --selftest PASS ✓ | charBLEU/charChrF 函数与 51 既有实现逐字一致（已在 51 实测顺序不变） | |
+| setup_env.sh | bash -n ✓ | — | 51 环境已存在（deepspeed 除外），脚本本身未在 51 执行 | 安装动作未验证 |
+| ds_config_zero3.json | json 校验 ✓ | — | **ZeRO-3 全量训练未实跑**（0 空卡） | |
+
+**未验证项清单**（如实报给 lead）：
+1. `train_timt_sft.py` 全量/冒烟训练实跑（含 8bit Adam、ZeRO-3、DeepSpeed 注入）——51 无空卡；
+2. `deepspeed==0.16.4` 在 qwen3vl_eval 的安装与 HF 注入行为；
+3. `render_sft_dataset.py --pool` 回填路径（新增功能）；
+4. `infer_timt.py` 的 ocr30k / mit10m 图片解析路径（新增功能）；
+5. 套件版 smoke_driver.sh 的 51 实跑与结构率验收；
+6. 链生成 API 调用在套件内端到端重跑（凭据未写入套件，需用户填 ds_env.json 后执行）；
+7. MMTIT/MIT-10M/OCR30K 全量评测与 COMET 全量（comet_eval 环境已核验存在）。
+
+---
+
+## 8. 上 git 纪律
+
+- `configs/paths.yaml` 与 `configs/ds_env.json` 已被 .gitignore 排除；仓库中只有 `*.example`
+  （无任何密钥/密码/token，服务器路径属可公开信息）。
+- 提交前自查：`grep -riE 'sk-[A-Za-z0-9]{8,}|api_key.{0,6}"sk-|password|passwd' . --exclude-dir=.git`
+  应为空（configs/ds_env.json.example 中的 `sk-REPLACE_ME` 为占位符属正常）；服务器登录密码等
+  任何真实凭据一律不得出现在仓库内。
+- `data/trans_*_15k_ids.txt` 是刻意入库的"编号 list"交付物（本任务要求）。
+
+---
+
+## 附录 A · 与规格书/计划的对应
+
+| 套件文件 | 对应 spec/plan 条目 |
+|---|---|
+| data/sample_trans_data.py | spec §2.1、plan §4.1（15K 池） |
+| data/gen_cpr_chain.py | spec §2.2（三阶段管线+四道闸口 G1）、plan §4.1 步骤 2 |
+| train/render_sft_dataset.py | spec §2.3/§2.4/§3.1-3.2（四范式+基座格式统一层） |
+| train/train_timt_sft.py | spec §3.2/§4、plan §4.2（全参、3ep、lr 3e-5、768px、ZeRO-3） |
+| train/infer_timt.py | spec §3.3（统一提取器）、plan §4.3（Fig-1 prompt、greedy、enable_thinking=False） |
+| train/smoke_driver.sh | spec §3.4（每基座冒烟验收判据） |
+| eval/*.py | plan §4.3（MMTIT 主评测 + MIT-10M 次评测 + OCR30K OOD）、实验记录 charBLEU 纪律 |
+| env/setup_env.sh | 实验记录 §1.1（qwen3vl_eval / comet_eval 版本事实） |

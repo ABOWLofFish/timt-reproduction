@@ -1,0 +1,57 @@
+# ============================================================================
+# paths.yaml.example — TIMT 复现套件的唯一集中配置
+# 用法：cp configs/paths.yaml.example configs/paths.yaml，按本机实况修改。
+# 该文件只含路径/模型名/环境名，绝不含密钥（API 凭据见 configs/ds_env.json.example）。
+# 以下取值均为 59.77.5.51（A6000-2）上 2026-12-07 核验过的真实路径。
+# ============================================================================
+
+server:
+  host: "59.77.5.51"
+  port: 2222
+  user: "zwr"
+  note: "密码认证；纪律：只写 zwr 自有目录、只用空卡、绝不 kill 他人进程（见 README §纪律）"
+
+env:
+  # 训练/推理环境（torch 2.7.1+cu126 / transformers 5.21.0 / peft / accelerate /
+  # bitsandbytes / flash-attn；deepspeed 需按 env/setup_env.sh 补装）
+  train_python: "/home/zwr/data/anaconda3/envs/qwen3vl_eval/bin/python"
+  # COMET 专用环境（transformers 4.57.6 + unbabel-comet 2.2.7；5.21 与 comet 的 xlmr 不兼容）
+  comet_python: "/home/zwr/data/anaconda3/envs/comet_eval/bin/python"
+  # 51 根分区 /tmp 常年 100% 满 → 所有任务 export TMPDIR 指向大分区
+  tmpdir: "/mnt/sdb/zwr/tmp"
+
+models:
+  qwen3vl_4b: "/home/zwr/data/mt_project/models/Qwen3-VL-4B-Instruct"
+  qwen35_4b: "/home/zwr/data/mt_project/models/Qwen3.5-4B"
+
+data:
+  # MIT-10M 原始训练 jsonl（split=train 字段；ZH-EN 全为 train，EN-ZH 需过滤 train）
+  mit10m_raw_zh_en: "/home/zwr/sdb/Image2Text/dataset/raw_train/MIT-10M/ZH-EN.jsonl"
+  mit10m_raw_en_zh: "/home/zwr/sdb/Image2Text/dataset/raw_train/MIT-10M/EN-ZH.jsonl"
+  # 已建好的 15K 子集（J0，seed 42，4500/4500/6000；id 清单见 data/trans_*_15k_ids.txt）
+  trans_zhen_15k: "/mnt/sdb/zwr/Image2Text/paper2_work/data/mit10m_zhen_15k.jsonl"
+  trans_enzh_15k: "/mnt/sdb/zwr/Image2Text/paper2_work/data/mit10m_enzh_15k.jsonl"
+  # C-P-R 链产物（2026-12-07 生产状态见 README §链生成；未冻结前以实测文件为准）
+  cpr_chains_zhen: "/mnt/sdb/zwr/Image2Text/paper2_work/data/mit10m_cpr_zhen_all.jsonl"
+  cpr_chains_enzh: "/mnt/sdb/zwr/Image2Text/paper2_work/data/mit10m_cpr_enzh_all.jsonl"
+  # 评测数据
+  mmtit_annotation: "/home/zwr/data/mt_project/data/mmtit_bench/annotation.jsonl"
+  mmtit_images: "/home/zwr/data/mt_project/data/mmtit_bench/images/images"
+  mit10m_test_zh_jsonl: "/mnt/sdb/zwr/Image2Text/paper2_work/data/mit10m_test_ZH.jsonl"
+  mit10m_test_zh_imgs: "/mnt/sdb/zwr/Image2Text/paper2_work/data/mit10m_test_imgs"
+  # EN 测试 jsonl 待从 HF gated 下载（token 在 51 ~/.cache/huggingface/token，见 README）
+  mit10m_test_en_jsonl: ""
+  mit10m_test_en_imgs: ""
+  # OCRMT30K v2.0（test 3449 张，中→英；参考译文用 before_tok_bpe 的干净版）
+  ocrmt30k_image_list: "/mnt/sdb/zwr/Image2Text/dataset/mc_tit/ocrmt30k_data/v2.0/after_proprecess/before_tok_bpe/image_test.txt"
+  ocrmt30k_test_refs: "/mnt/sdb/zwr/Image2Text/dataset/mc_tit/ocrmt30k_data/v2.0/after_proprecess/before_tok_bpe/ocr_en_test.txt"
+  ocrmt30k_test_srcs: "/mnt/sdb/zwr/Image2Text/dataset/mc_tit/ocrmt30k_data/v2.0/after_proprecess/before_tok_bpe/ocr_zh_test.txt"
+  # 从 whole_image_v2.zip 只抽取 3,449 张 test 图后的目录（命令见 README Step 7c），例如：
+  # /mnt/sdb/zwr/Image2Text/paper2_work/data/ocrmt30k_test_imgs/whole_image_v2
+  ocrmt30k_images_dir: ""
+
+# 自有工作目录（只写这里；51 其余目录只读）
+workdir: "/mnt/sdb/zwr/Image2Text/paper2_work"
+
+# C-P-R 链生成 API 配置（相对路径按套件根目录解析；模板见 configs/ds_env.json.example）
+api: "configs/ds_env.json"

@@ -1,0 +1,20 @@
+# 本机配置与凭据 —— 绝不入库
+configs/paths.yaml
+configs/ds_env.json
+*.env
+*.key
+
+# 运行产物
+preds/
+logs/
+ckpts/
+models/
+outputs/
+__pycache__/
+*.pyc
+*.jsonl
+!data/trans_zhen_15k_ids.txt
+!data/trans_enzh_15k_ids.txt
+
+# 系统
+.DS_Store

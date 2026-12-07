@@ -1,0 +1,11 @@
+{
+  "_README": "复制为 configs/ds_env.json 并填入真实 key。该文件已被 .gitignore 排除，绝不入库。gen_cpr_chain.py 自动识别两种端点格式（load_api 按字段存在性判断）。",
+  "_format_openai": "OpenAI 兼容端点 —— 51 上已验证（ds_env_v2.json 即此格式；model=deepseek-chat 实际路由 deepseek-flash）。",
+  "api_key": "sk-REPLACE_ME",
+  "base_url": "https://api.deepseek.com/v1",
+  "model": "deepseek-chat",
+  "_format_anthropic": "如需 Anthropic 兼容端点：删除上面 api_key/base_url/model 三个字段，改用以下三行（脚本对 ANTHROPIC_BASE_URL 自动追加 /v1/messages）：",
+  "ANTHROPIC_AUTH_TOKEN": "sk-ant-REPLACE_ME",
+  "ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic",
+  "anthropic_model": "deepseek-chat"
+}
