@@ -86,7 +86,7 @@ run_smoke() { # $1=name $2=variant $3=base_dir_name
   CUDA_VISIBLE_DEVICES=$gpu "$ENV" "$KIT/train/train_timt_sft.py" \
     --base "$MODEL_ROOT/$3" \
     --train "$WORKDIR/data/sft_trial_${3}_${2}.jsonl" --variant "$2" \
-    --out "$WORKDIR/models/timt_smoke/$1" --max-steps 50 --batch 1 --accum 16 \
+    --out "$WORKDIR/models/timt_smoke/$1" --max-steps 50 --batch 2 --accum 2 --size-longest 589824 \
     --lr 3e-5 --optim paged_adamw_8bit \
     > "logs/smoke_$1.log" 2>&1
   local rc=$?

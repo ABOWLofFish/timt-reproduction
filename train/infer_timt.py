@@ -73,6 +73,8 @@ def main():
     ap.add_argument("--variant", choices=["direct", "simplecot", "cpr"], required=True)
     ap.add_argument("--n", type=int, default=0)
     ap.add_argument("--max-new", type=int, default=2048)
+    ap.add_argument("--size-longest", type=int, default=2457600,
+                    help="图像预算（必须与训练一致；8×A6000 版默认 2.34M px²）")
     args = ap.parse_args()
 
     cfg = load_paths(args.config)
@@ -100,6 +102,12 @@ def main():
     model = AutoModelForImageTextToText.from_pretrained(
         args.model, torch_dtype=torch.bfloat16, device_map="cuda", trust_remote_code=True)
     processor = AutoProcessor.from_pretrained(args.model, trust_remote_code=True)
+    try:
+        processor.image_processor.size = {"longest_edge": args.size_longest,
+                                          "shortest_edge": 65536}
+        print(f"[px] longest={args.size_longest}", flush=True)
+    except Exception as e:
+        print("[px] set failed:", e, flush=True)
     model.eval()
     print("[load] done", flush=True)
 

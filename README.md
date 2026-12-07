@@ -264,27 +264,30 @@ nohup bash $KIT/train/smoke_driver.sh > logs/smoke_driver.out 2>&1 &
 # 日志：logs/smoke_driver.log；state：logs/smoke_driver.state；各冒烟明细：logs/smoke_<name>.log
 ```
 
-### Step 6 · 全量 SFT（4 卡 ZeRO-3；6 变体串行，watcher/空卡纪律见 §4）
+### Step 6 · 全量 SFT（**8×A6000 ZeRO-3**；6 变体串行；目标机无共享约束时可省 watcher）
 
-超参对齐论文（全参、3 epochs、lr 3e-5、报最终 checkpoint）+ 本地约束（768px、grad ckpt、
-flash-attn2、warmup 3%、cosine、每 200 步存点 + resume 开关）：
+超参对齐论文（全参、3 epochs、lr 3e-5、报最终 checkpoint）+ 8×A6000 放大版约束
+（**2.34M px²、全局 batch 128 = 每卡 4 × accum 4 × 8 卡**、grad ckpt、flash-attn2、
+warmup 3%、cosine、每 200 步存点 + resume 开关）：
 
 ```bash
 cd $KIT
-PY=/home/zwr/data/anaconda3/envs/qwen3vl_eval/bin/python
-export TMPDIR=/mnt/sdb/zwr/tmp
+export TMPDIR=/tmp            # 8 卡机一般根分区充裕；若 /tmp 满则改到本地大分区
 # 每个变体一条（双语 30K 单模型 = ZH+EN 两个渲染包一起喂）：
-$PY train/train_timt_sft.py --base-key models.qwen35_4b \
+deepspeed --num_gpus 8 train/train_timt_sft.py --base-key models.qwen35_4b \
     --train $WORK/data/sft_qwen35_4b_cpr_zhen.jsonl $WORK/data/sft_qwen35_4b_cpr_enzh.jsonl \
     --variant cpr --out $WORK/models/timt_sft/qwen35_cpr \
-    --epochs 3 --lr 3e-5 --batch 2 --accum 4 \
+    --epochs 3 --lr 3e-5 --batch 4 --accum 4 --size-longest 2457600 \
     --deepspeed train/ds_config_zero3.json --save-steps 200 \
     > $WORK/logs/train_qwen35_cpr.log 2>&1
 # 队列顺序：qwen35_4b×3 → qwen3vl_4b×3（对应 spec §4 矩阵，全部必做）
-# 单卡冒烟命令见 §4（batch1 ≈130s/步 的教训——只用于 50 步冒烟）
+# 预估：每变体 30K×3ep、全局 batch 128 ≈ 4–6 小时；6 变体串行 ≈ 1–1.5 天。
+# lr 说明：默认 3e-5 对齐论文；若 batch 128 下收敛偏慢，可试 5e-5（--lr 5e-5）。
+# ZeRO 说明：默认 ZeRO-3；显存实测宽裕时可把 ds_config 的 "stage": 3 改 2 提速。
+# 单卡/冒烟命令见 Step 5（batch2/accum2、--size-longest 589824，仅 50 步冒烟用）。
 ```
 
-### Step 7 · 推理（1 卡/模型；MMTIT ≈ 3–6h、MIT-10M ≈ 10–20min、OCR30K ≈ 2–4h）
+### Step 7 · 推理（1 卡/模型；MMTIT ≈ 3–6h、MIT-10M ≈ 10–20min、OCR30K ≈ 2–4h；px 默认 2.34M 与训练一致，勿改）
 
 ```bash
 cd $KIT
@@ -347,14 +350,16 @@ $CPY eval/eval_mmtit.py --pred $WORK/preds/mmtit_qwen35_cpr_other2zh.jsonl \
 - **单卡全参 4B 的教训**：batch=1、accum=16、768px 时 ≈ **130s/步**（参考实现无
   causal-conv1d/flash-linear-attention 内核）；按 30K×3ep/eff32 ≈ 2,813 步折算单卡 ≈ **4 天+/次**，
   6 次 ≈ 25 天+ —— 不可行。参考点：judge LoRA SFT（无内核）≈ 85s/步。
-- **推荐：4×A6000 ZeRO-3**（`train/ds_config_zero3.json`）+ flash-attn2 + grad ckpt +
-  batch2×accum4（eff batch 32）→ 预估 5–15s/步 → 每次 ≈ **4–12 小时**，6 次合计 ≈ **1–3 GPU-天**
-  （保守按计划 6–12 GPU-天 折算入排期）。显存仍紧则 batch1×accum8。
-- **空卡纪律**（铁律，沿用实验记录）：动手前 `nvidia-smi` 双层确认（显存 <1000MiB **且**无
+- **推荐：8×A6000 ZeRO-3**（`train/ds_config_zero3.json`）+ flash-attn2 + grad ckpt +
+  **batch4×accum4×8 卡（全局 batch 128）+ 2.34M px²** → 预估 2–6s/步 → 每变体 ≈ **4–6 小时**，
+  6 变体串行 ≈ **1–1.5 天**。显存偏紧则 batch2×accum8（全局仍 128）。
+- **单卡/冒烟配置**（仅 Step 5 的 50 步结构率验证）：batch2×accum2、`--size-longest 589824`。
+- **空卡纪律**（共享机铁律，沿用实验记录）：动手前 `nvidia-smi` 双层确认（显存 <1000MiB **且**无
   compute 进程）；只用空卡；**绝不打断/杀死他人进程，只允许终止自己发起的进程**；51 GPU7 已掉卡
   勿调度；只写 `$WORK` 等自有目录。长任务一律 nohup + 日志；每 200 步存点 + `--resume` 断点续训。
-- 51 根分区 **/tmp 100% 满**：所有任务先 `export TMPDIR=/mnt/sdb/zwr/tmp`（套件 smoke_driver
-  已自动设置）。
+  **自有机/独占机可忽略本条的排队等待**。
+- **TMPDIR**：51 根分区 /tmp 100% 满 → 51 上所有任务先 `export TMPDIR=/mnt/sdb/zwr/tmp`；
+  8 卡目标机如根分区充裕用默认即可。
 - 中断/过拟合预案：val loss 发散降 2 epochs 并记录；双语互扰退分方向双模型（spec R16，W2 末
   500 步对照定案）。
 

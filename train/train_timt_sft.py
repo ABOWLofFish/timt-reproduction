@@ -19,16 +19,16 @@ Qwen3.5 的 mm_token_type_ids 由 processor 生成、flash_attention_2 优先（
 （目标文本由 render_sft_dataset.py 生成在数据包 answer 字段，本脚本只做编码与 collate。）
 
 用法:
-  单卡/冒烟（batch 1 + accum 16 ≈ 130s/步 的教训；仅 50 步冒烟用）:
+  单卡/冒烟（仅 50 步冒烟用；验证结构率，非正式训练配置）:
     python train/train_timt_sft.py --base-key models.qwen35_4b \
         --train data/sft_qwen35_cpr_zhen.jsonl --variant cpr \
-        --out ckpts/smoke_qwen35_cpr --max-steps 50 --batch 1 --accum 16 \
-        --optim paged_adamw_8bit
-  4 卡 ZeRO-3 全量（对齐论文超参：全参、3 epochs、lr 3e-5）:
-    python train/train_timt_sft.py --base-key models.qwen35_4b \
+        --out ckpts/smoke_qwen35_cpr --max-steps 50 --batch 2 --accum 2 \
+        --size-longest 589824 --optim paged_adamw_8bit
+  8 卡 A6000 ZeRO-3 全量（对齐论文超参：全参、3 epochs、lr 3e-5；全局 batch=4×4×8=128）:
+    deepspeed --num_gpus 8 train/train_timt_sft.py --base-key models.qwen35_4b \
         --train data/sft_qwen35_cpr_30k.jsonl --variant cpr \
         --out ckpts/qwen35_cpr --epochs 3 --lr 3e-5 --deepspeed train/ds_config_zero3.json \
-        --save-steps 200 --batch 2 --accum 4
+        --save-steps 200 --batch 4 --accum 4 --size-longest 2457600
 """
 import argparse
 import json
@@ -60,8 +60,8 @@ def main():
                     choices=["linear", "cosine", "cosine_with_restarts", "polynomial",
                              "constant", "constant_with_warmup"])
     ap.add_argument("--warmup-ratio", type=float, default=0.03)
-    ap.add_argument("--batch", type=int, default=2)
-    ap.add_argument("--accum", type=int, default=16)
+    ap.add_argument("--batch", type=int, default=4)
+    ap.add_argument("--accum", type=int, default=4)
     ap.add_argument("--max-steps", type=int, default=-1)
     ap.add_argument("--save-steps", type=int, default=200)
     ap.add_argument("--deepspeed", default=None,
@@ -72,7 +72,7 @@ def main():
                     help="单卡 48G 全参用 paged_adamw_8bit；DeepSpeed 下由 HF 注入 DS config")
     ap.add_argument("--resume", default=None)
     ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--size-longest", type=int, default=589824)   # Qwen3.5 约定 = 768^2
+    ap.add_argument("--size-longest", type=int, default=2457600)   # 2.34M px² ≈ 1568²（8×A6000 版默认；单卡/冒烟传 589824）
     ap.add_argument("--size-shortest", type=int, default=65536)   # = 256^2
     ap.add_argument("--max-answer-len", type=int, default=1536)
     args = ap.parse_args()
