@@ -1,13 +1,19 @@
-# TIMT 复现套件：CPR-Trans 式图文翻译 SFT（Direct / SimpleCoT / CPR）
+# TIMT 复现套件：CPR-Trans 式图文翻译 SFT + MT3 式规则奖励 RL
 
-> 本套件可从零复现「CPR-Trans 式图文翻译 SFT」的完整训练线：
-> **6 变体 = {Qwen3-VL-4B-Instruct, Qwen3.5-4B} × {Direct, SimpleCoT, CPR}**，
-> 训练数据 = MIT-10M 中英子集 30K（ZH-EN 15K + EN-ZH 15K，seed 42，easy/medium/hard = 4,500/4,500/6,000），
-> 评测 = MMTIT-Bench（charBLEU/charChrF/可选 COMET）+ MIT-10M test + OCRMT30K。
+> 本套件可从零复现两条 TIMT 复现线（`timt_reproduction_plan.md` 目标① + 目标②），
+> **完整训练矩阵 = 2 基座 × 4 变体 = 8 次训练**：
+> {Qwen3-VL-4B-Instruct, Qwen3.5-4B} × {Direct, SimpleCoT, CPR, **MT3-RL**}。
+> - **① CPR-Trans 式 SFT**（6 变体，Step 2–8）：训练数据 = MIT-10M 中英子集 30K
+>   （ZH-EN 15K + EN-ZH 15K，seed 42，easy/medium/hard = 4,500/4,500/6,000）。
+> - **② MT3 式规则奖励 RL**（2 变体，Step 9）：两基座 zero-start、**全量 15K 池**（可双语 30K）、
+>   **全参 8×A6000 DDP + 8bit Adam**，GRPO 奖励 = 0.5·charBLEU + 0.3·charChrF + 0.2·METEOR
+>   （MT3 未披露权重 → 自定，脚注声明）。
+> 评测 = MMTIT-Bench（charBLEU/charChrF/可选 COMET）+ MIT-10M test + OCRMT30K（两线共用）。
 > 口径与规格书完全对齐：`paper2_litreview/timt_reproduction_data_spec.md`（v2）+
 > `timt_reproduction_plan.md` + `ops/exec_runbook_w1.md` + `实验记录.md`。
 >
-> 目标机：59.77.5.51（A6000-2）。**所有命令均为 51 机上可直接粘贴执行的命令。**
+> 目标机：59.77.5.51（A6000-2，共享机，冒烟/排队）+ 8×A6000 独占目标机（正式训练）。
+> **所有命令可直接粘贴执行。**
 
 ---
 
@@ -30,7 +36,21 @@ canonical 链文件（只存一次：cognition/perception/trans + 池字段）
    │  infer_timt.py（<answer> 提取 + 结构率检查，enable_thinking=False，greedy）
    ▼
 eval_mmtit.py / eval_mit10m.py / eval_ocr30k.py（charBLEU/charChrF 顺序不变实现；COMET 可选）
+
+═══════════ 目标② · MT3 式规则奖励 RL（Step 9，与①共用 15K 池与评测） ═══════════
+15K×2 pool（全量，与①同池）──▶ torchrun --nproc_per_node=8 grpo_mt3_rule.py
+   │  两基座 zero-start、全参 8×A6000 DDP + 8bit Adam；B=32×G=8；奖励=0.5·charBLEU+0.3·charChrF
+   ▼  +0.2·METEOR+长度罚/解析罚；KL β=0.04；每 50 步 ckpt（留 2）+ 每 25 步 held-out 三闸早停
+mt3_rule checkpoint（×2 基座）──▶ infer_timt.py（--variant direct）──▶ eval_mmtit/eval_mit10m/eval_ocr30k
+（2K 子集 mt3_subset_2k.py 仅用于冒烟；正式训练不吃 2K）
 ```
+
+**完整训练矩阵（8 次训练）**：
+
+| 基座 | Direct SFT | SimpleCoT SFT | CPR SFT | MT3 式 RL |
+|---|---|---|---|---|
+| Qwen3-VL-4B-Instruct | Step 6 | Step 6 | Step 6 | Step 9（`--base-key models.qwen3vl_4b`） |
+| Qwen3.5-4B | Step 6 | Step 6 | Step 6 | Step 9（默认） |
 
 四范式 assistant 目标（spec §2.3，逐字）：
 
@@ -62,10 +82,12 @@ paper2_repro_kit/
 │   ├── trans_enzh_15k_ids.txt       # 51 上已建 EN-ZH 15K 的真实 id 清单（15,000 行）
 │   ├── gen_cpr_chain.py             # 三阶段 C-P-R 链生成（可选，仅重新生产时用；默认用 HF 已发布链）
 │   ├── build_remaining_input.py     # （可选）链生成重试配方：pool 中尚未产链的行
-│   └── build_retry_input.py         # （可选）链生成重试配方：.dropped → 补产输入
+│   ├── build_retry_input.py         # （可选）链生成重试配方：.dropped → 补产输入
+│   └── mt3_subset_2k.py             # 目标②冒烟：从 15K pool 抽 2K 子集（600/600/800，seed 42）
 ├── train/
 │   ├── render_sft_dataset.py        # canonical 链 → 6 变体 SFT 数据包（官方 chat_template）
 │   ├── train_timt_sft.py            # 全参 SFT（8bit Adam + DeepSpeed，mm_token_type_ids）
+│   ├── grpo_mt3_rule.py             # 目标②：MT3 式规则奖励 GRPO 生产脚本（全参 8 卡 DDP + 8bit Adam；torchrun）
 │   ├── infer_timt.py                # MMTIT/MIT-10M/OCR30K 推理 + <answer> 提取 + 结构率
 │   ├── ds_config_zero3.json         # DeepSpeed ZeRO-3 配置
 │   └── smoke_driver.sh              # 每基座微步冒烟（等空卡排队 + §3.4 结构率验收）
@@ -343,6 +365,51 @@ $CPY eval/eval_mmtit.py --pred $WORK/preds/mmtit_qwen35_cpr_other2zh.jsonl \
 对比行 = 零样本 → Direct → SimpleCoT → CPR 同数据同基座算 delta；论文官方数字仅作 †† 参考行
 （基座+数据均不同，脚注声明）。
 
+### Step 9 · MT3 式规则奖励 RL（目标②，plan §5；**全量 15K/30K，8 卡全参**）
+
+口径声明（plan §2/§5.1）：MT3 官方**未开源**代码/权重/15K 选取 → 训练数据自选（**完整 15K
+池**，与①完全同池；可双语 30K）+ 奖励权重自定（0.5/0.3/0.2），脚注声明。zero-start =
+Qwen3.5-4B / Qwen3-VL-4B Instruct 裸基座（论文用 Qwen2.5-VL-7B；按 12-03 定稿用自家基座）。
+奖励：`r = 0.5·charBLEU/100 + 0.3·charChrF/100 + 0.2·METEOR − 0.001·len − 长度罚`
+（|len_hyp−len_ref|/len_ref > 0.3 → −0.2；空译文 −0.3）。**正式训练 = 全参 + 8bit Adam +
+8×A6000 DDP**（`grpo_mt3_rule.py`，torchrun 启动，单卡/多卡同一入口）；评测用
+`infer_timt.py --variant direct`（MT3 输出为纯译文，无 `<answer>` 标签）。
+
+```bash
+cd $KIT
+PY=/home/zwr/data/anaconda3/envs/qwen3vl_eval/bin/python
+export TMPDIR=/mnt/sdb/zwr/tmp          # 51 冒烟时用；8 卡目标机根分区充裕可省
+# 9a. 冒烟（8–16 步，0.5 天，基座即正式基座；判据：mean_r 随步数上升 + held-out charBLEU 无崩塌；
+#     用 2K 子集 + LoRA 只为压缩冒烟成本，正式跑不吃 2K）
+$PY data/mt3_subset_2k.py --pool-key data.trans_zhen_15k \
+    --out $WORK/data/mt3_rl_zhen_2k.jsonl
+$PY train/grpo_mt3_rule.py --lora --steps 8 --B 2 --G 2 --ckpt-every 4 --eval-every 4 \
+    --data $WORK/data/mt3_rl_zhen_2k.jsonl --out $WORK/models/mt3_rule_smoke
+# 9b. 正式 · Qwen3.5-4B · ZH-EN 15K 全量（B=32×G=8 → 469 步 ≈ 3.5–4 天；默认全参+8bit Adam）
+torchrun --nproc_per_node=8 train/grpo_mt3_rule.py \
+    --data $WORK/data/mit10m_zhen_15k.jsonl \
+    --out $WORK/models/mt3_rule_qwen35_zhen --B 32 --G 8
+# 9c. 正式 · Qwen3-VL-4B · ZH-EN 15K（矩阵第二列，其余参数完全一致）
+torchrun --nproc_per_node=8 train/grpo_mt3_rule.py \
+    --base-key models.qwen3vl_4b --data $WORK/data/mit10m_zhen_15k.jsonl \
+    --out $WORK/models/mt3_rule_qwen3vl_zhen --B 32 --G 8
+# 9d.（可选）双语 30K 单模型（两个 pool 一起喂 → 938 步 ≈ 7–8 天；src_lang 自动选 task 文案）
+torchrun --nproc_per_node=8 train/grpo_mt3_rule.py \
+    --data $WORK/data/mit10m_zhen_15k.jsonl $WORK/data/mit10m_enzh_15k.jsonl \
+    --out $WORK/models/mt3_rule_30k --B 32 --G 8
+# 9e. 评测（与①完全同一套；对齐 MT3 表：ZH-EN 文献行 BLEU 20.31 / chrF++ 44.42 / METEOR 43.99）
+$PY train/infer_timt.py --model $WORK/models/mt3_rule_qwen35_zhen_final --variant direct \
+    --mode mit10m --src-lang ZH --tgt-lang EN --out $WORK/preds/mit_zhen_mt3.jsonl
+$PY eval/eval_mit10m.py --pred $WORK/preds/mit_zhen_mt3.jsonl --src-lang ZH --tgt-lang EN --selftest
+$PY eval/eval_ocr30k.py --pred $WORK/preds/ocr30k_mt3.jsonl --selftest   # OOD 行
+# 结果落位：表 A/C 的"MT3 式 RL"复现行（两基座各一行）；与 CPR-SFT 复现行 head-to-head（同池同基座）
+```
+
+> 完整训练矩阵 = **2 基座 × 4 变体 = 8 次训练**：{Qwen3-VL-4B, Qwen3.5-4B} ×
+> {Direct, SimpleCoT, CPR（Step 6 SFT）+ MT3-RL（Step 9）}。断点续训 `--resume`；
+> ckpt 每 50 步自动保留最近 2 个；held-out 三闸早停每 25 步（计划 §5.1 的 10/20 可按实况用
+> `--ckpt-every/--eval-every` 调回）。时间账与显存预算见 §4。
+
 ---
 
 ## 4. GPU 需求与实测步时（教训内建）
@@ -354,6 +421,11 @@ $CPY eval/eval_mmtit.py --pred $WORK/preds/mmtit_qwen35_cpr_other2zh.jsonl \
   **batch4×accum4×8 卡（全局 batch 128）+ 2.34M px²** → 预估 2–6s/步 → 每变体 ≈ **4–6 小时**，
   6 变体串行 ≈ **1–1.5 天**。显存偏紧则 batch2×accum8（全局仍 128）。
 - **单卡/冒烟配置**（仅 Step 5 的 50 步结构率验证）：batch2×accum2、`--size-longest 589824`。
+- **MT3 式 RL 时间账**（目标②，8 卡 DDP，实测折算）：4B 单遍 rollout ≈ 18–20s。每 rank 32 次
+  rollout（B=32×G=8）≈ **10–11 分钟/步** → 15K/32 ≈ 469 步 ≈ **3.5–4 天/方向/基座**；
+  B=16×G=8（313 步）≈ 2–3 天。两基座各跑 ZH-EN ≈ 7–8 天；双语 30K 单模型（938 步）≈ 7–8 天/基座。
+  显存预算：policy 8.8 + grads 8.8 + 8bit 状态 8.8 + ref 8.8 ≈ 35GB + 激活（grad ckpt）→ 48G
+  单卡全参可容。**B=32×G=16 每步 4–5h 的教训勿踩**（11-19 实测）；冒烟 B=2×G=2 ≈ 1–2 分钟/步。
 - **空卡纪律**（共享机铁律，沿用实验记录）：动手前 `nvidia-smi` 双层确认（显存 <1000MiB **且**无
   compute 进程）；只用空卡；**绝不打断/杀死他人进程，只允许终止自己发起的进程**；51 GPU7 已掉卡
   勿调度；只写 `$WORK` 等自有目录。长任务一律 nohup + 日志；每 200 步存点 + `--resume` 断点续训。
@@ -392,6 +464,12 @@ $CPY eval/eval_mmtit.py --pred $WORK/preds/mmtit_qwen35_cpr_other2zh.jsonl \
     `<imgdir>/<basename>`（51 上 100 张 zh 图是平铺目录）。
 13. **Python 版本与采样一致性**：`random.sample` 结果依赖解释器版本；id 自检失败时用 51 系统
     python3（3.10.12）复跑（建库同版，已实测逐位一致）。
+14. **METEOR 依赖 nltk+wordnet**：51 的 qwen3vl_eval 未装 nltk（2026-12-11 核验）→
+    `pip install nltk==3.9.1 && python -m nltk.downloader wordnet omw-1.4`；下载失败时
+    `grpo_mt3_rule.py` 自动把 METEOR 权重重归一化到 charBLEU/charChrF（奖励公式变化须在论文脚注声明）。
+15. **GRPO 老坑**（grpo_mt3_rule.py 已内置防御）：`gradient_checkpointing` 必须同时
+    `use_cache=False`；rollout 用 `policy.eval()+no_grad`、logprob 才开 grad；KL 锚定冻结基座；
+    ref 与 policy 各占一份显存（4B bf16 ≈ 8.8GB×2）。
 
 ---
 
@@ -407,6 +485,9 @@ $CPY eval/eval_mmtit.py --pred $WORK/preds/mmtit_qwen35_cpr_other2zh.jsonl \
 - **R14 SimpleCoT 为重建假设**：论文补充材料不可达，开工前请对照论文图 2/补充材料复核（spec §2.3）。
 - **R17 基座差异**：论文在 Qwen2.5-VL-3B/7B 上报分；我们只在自家 4B 基座算同数据 delta，官方
   数字标 †† 并在论文脚注声明。
+- **R18 MT3 不可比性（目标②）**：MT3 官方代码/权重/15K 选取/奖励权重均未披露（plan §2 已核验）→
+  我们的"MT3 式 RL"行 = 全量 15K 同池 + 自定奖励权重 + 自家基座，文献行（ZH-EN 20.31/44.42/43.99）
+  标 †；论文脚注声明三处差异。与 CPR-SFT 复现行的 head-to-head 不受影响（同池同基座）。
 
 ---
 
@@ -422,17 +503,23 @@ $CPY eval/eval_mmtit.py --pred $WORK/preds/mmtit_qwen35_cpr_other2zh.jsonl \
 | infer_timt.py | py_compile ✓ | --help stub + extract_answer 四通道单测 ✓ | 51 版（mmtit 模式）已跑通 20 条冒烟 ✓；ocr30k/mit10m 图片解析为新增 | |
 | smoke_driver.sh | bash -n ✓ | 结构率判定 awk 单测 ✓ | 51 v2 版驻留待空卡；本套件版（读 paths.yaml）未实跑 | |
 | eval_{mmtit,mit10m,ocr30k}.py | py_compile ✓ | 合成数据全流程 + --selftest PASS ✓ | charBLEU/charChrF 函数与 51 既有实现逐字一致（已在 51 实测顺序不变） | |
-| setup_env.sh | bash -n ✓ | — | 51 环境已存在（deepspeed 除外），脚本本身未在 51 执行 | 安装动作未验证 |
+| mt3_subset_2k.py | py_compile ✓ | 本地合成池全流程（600/600/800 分层/配额自检）✓ | 51 实跑未做（仅冒烟用；正式训练用全量 15K） | 纯 stdlib |
+| grpo_mt3_rule.py | py_compile ✓ | --help stub + rule_reward 单测（完美/空/长度罚/METEOR 降级重归一化）+ 三闸早停推演 + split_work/sample_prompt_indices 分片单测 ✓ | **训练未实跑**（含 8 卡 DDP 路径）；管线 fork 自 51 验证过的 grpo_run.py（encode/logprob/advantage 同款） | 依赖 GPU；METEOR 需 nltk |
+| setup_env.sh | bash -n ✓ | — | 51 环境已存在（deepspeed/nltk 除外），脚本本身未在 51 执行 | 安装动作未验证 |
 | ds_config_zero3.json | json 校验 ✓ | — | **ZeRO-3 全量训练未实跑**（0 空卡） | |
 
 **未验证项清单**（如实报给 lead）：
 1. `train_timt_sft.py` 全量/冒烟训练实跑（含 8bit Adam、ZeRO-3、DeepSpeed 注入）——51 无空卡；
 2. `deepspeed==0.16.4` 在 qwen3vl_eval 的安装与 HF 注入行为；
-3. `render_sft_dataset.py --pool` 回填路径（新增功能）；
+3. `render_sft_dataset.py --pool`/`--img-prefix` 回填路径（新增功能）；
 4. `infer_timt.py` 的 ocr30k / mit10m 图片解析路径（新增功能）；
 5. 套件版 smoke_driver.sh 的 51 实跑与结构率验收；
 6. 链生成 API 调用在套件内端到端重跑（凭据未写入套件，需用户填 ds_env.json 后执行）；
-7. MMTIT/MIT-10M/OCR30K 全量评测与 COMET 全量（comet_eval 环境已核验存在）。
+7. MMTIT/MIT-10M/OCR30K 全量评测与 COMET 全量（comet_eval 环境已核验存在）；
+8. **`grpo_mt3_rule.py` 训练实跑**（单卡冒烟与 8 卡 DDP 全参路径、held-out 三闸早停；
+   DDP 分片/采样/梯度归约逻辑已本地单测，但未在 GPU 上端到端跑）；
+9. `mt3_subset_2k.py` 的 51 实跑（仅冒烟用途，不阻塞正式训练）；
+10. nltk/wordnet 在 qwen3vl_eval 的安装与 METEOR 全量（缺省降级分支已单测）。
 
 ---
 
@@ -458,4 +545,6 @@ $CPY eval/eval_mmtit.py --pred $WORK/preds/mmtit_qwen35_cpr_other2zh.jsonl \
 | train/infer_timt.py | spec §3.3（统一提取器）、plan §4.3（Fig-1 prompt、greedy、enable_thinking=False） |
 | train/smoke_driver.sh | spec §3.4（每基座冒烟验收判据） |
 | eval/*.py | plan §4.3（MMTIT 主评测 + MIT-10M 次评测 + OCR30K OOD）、实验记录 charBLEU 纪律 |
-| env/setup_env.sh | 实验记录 §1.1（qwen3vl_eval / comet_eval 版本事实） |
+| data/mt3_subset_2k.py | plan §5.1（目标②冒烟用 2K 子集 600/600/800，seed 42） |
+| train/grpo_mt3_rule.py | plan §5（目标②生产：全量 15K/30K、规则奖励 GRPO、全参 8 卡 DDP + 8bit Adam、B=32×G=8、KL β=0.04、三闸早停）、实验记录 ⑫⑬㉓ 教训 |
+| env/setup_env.sh | 实验记录 §1.1（qwen3vl_eval / comet_eval 版本事实）+ nltk/METEOR |

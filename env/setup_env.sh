@@ -48,7 +48,11 @@ $TRAIN_PY -m pip install $PIP_BIN flash-attn==2.8.3.post2 || {
 }
 # deepspeed：注意 51 的 qwen3vl_eval 尚未装（其他 env 有），ZeRO-3 全量训练前必须装
 $TRAIN_PY -m pip install $PIP_BIN deepspeed==0.16.4
-# （可选，后续 MT3 式 RL 才需要）trl 1.18.1
+# MT3 式 RL（train/grpo_mt3_rule.py）的 METEOR 分量需要 nltk + wordnet（51 的 qwen3vl_eval 未装）
+$TRAIN_PY -m pip install $PIP_BIN nltk==3.9.1
+$TRAIN_PY -m nltk.downloader wordnet omw-1.4 || \
+  echo "[WARN] nltk 数据下载失败：grpo_mt3_rule.py 会自动把 METEOR 权重重归一化到 charBLEU/charChrF（脚注声明）"
+# （可选，后续 MT3 式 RL）trl 1.18.1
 # $TRAIN_PY -m pip install $PIP_BIN trl==1.18.1
 
 echo "=== [2/3] COMET 专用环境 ${ENV_COMET}（transformers 4.57.6，勿与训练 env 混用） ==="

@@ -2,7 +2,7 @@
 # paths.yaml.example — TIMT 复现套件的唯一集中配置
 # 用法：cp configs/paths.yaml.example configs/paths.yaml，按本机实况修改。
 # 该文件只含路径/模型名/环境名，绝不含密钥（API 凭据见 configs/ds_env.json.example）。
-# 以下取值均为 59.77.5.51（A6000-2）上 2026-12-07 核验过的真实路径。
+# 以下取值均为 59.77.5.51（A6000-2）上核验过的真实路径（2026-12-07/12-11 两轮复核）。
 # ============================================================================
 
 server:
@@ -31,9 +31,13 @@ data:
   # 已建好的 15K 子集（J0，seed 42，4500/4500/6000；id 清单见 data/trans_*_15k_ids.txt）
   trans_zhen_15k: "/mnt/sdb/zwr/Image2Text/paper2_work/data/mit10m_zhen_15k.jsonl"
   trans_enzh_15k: "/mnt/sdb/zwr/Image2Text/paper2_work/data/mit10m_enzh_15k.jsonl"
-  # C-P-R 链产物（2026-12-07 生产状态见 README §链生成；未冻结前以实测文件为准）
+  # C-P-R 链产物（推荐直接 ln HF 发布版，见 README Step 3；51 本地冻结态：
+  # zhen_all2=14,426 / enzh_all=14,791 行，补产批次 *_retry_out 未合并）
   cpr_chains_zhen: "/mnt/sdb/zwr/Image2Text/paper2_work/data/mit10m_cpr_zhen_all.jsonl"
   cpr_chains_enzh: "/mnt/sdb/zwr/Image2Text/paper2_work/data/mit10m_cpr_enzh_all.jsonl"
+  # MT3 式 RL：正式训练用全量 trans_zhen_15k（grpo_mt3_rule.py 默认，可多文件=双语 30K）；
+  # 2K 子集（data/mt3_subset_2k.py，600/600/800，seed 42）仅用于冒烟
+  mt3_rl_2k_zhen: "/mnt/sdb/zwr/Image2Text/paper2_work/data/mt3_rl_zhen_2k.jsonl"
   # 评测数据
   mmtit_annotation: "/home/zwr/data/mt_project/data/mmtit_bench/annotation.jsonl"
   mmtit_images: "/home/zwr/data/mt_project/data/mmtit_bench/images/images"
